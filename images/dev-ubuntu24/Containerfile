@@ -1,0 +1,34 @@
+ARG UBUNTU_BASE
+FROM ${UBUNTU_BASE}
+
+ARG UBUNTU_BASE_TAG=ubuntu:24.04
+
+LABEL org.opencontainers.image.title="podman-tools Ubuntu developer environment" \
+      org.opencontainers.image.description="Local rootless development environment based on ${UBUNTU_BASE_TAG}" \
+      io.thelarklan.podman-tools.profile="dev-ubuntu24" \
+      io.thelarklan.podman-tools.base-tag="${UBUNTU_BASE_TAG}"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends \
+        bash \
+        build-essential \
+        ca-certificates \
+        curl \
+        git \
+        git-lfs \
+        less \
+        openssh-client \
+        python3 \
+        shellcheck \
+        util-linux \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupmod --new-name dev ubuntu \
+    && usermod --login dev --home /home/dev --move-home --shell /bin/bash ubuntu
+
+COPY images/dev-ubuntu24/entrypoint.sh /usr/local/bin/podman-tools-entrypoint
+RUN chmod 0755 /usr/local/bin/podman-tools-entrypoint
+
+ENTRYPOINT ["/usr/local/bin/podman-tools-entrypoint"]
+CMD ["bash", "--login"]

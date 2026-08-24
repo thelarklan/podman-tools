@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+repository=$(git -C "$script_dir/.." rev-parse --show-toplevel)
+scanner="$repository/scripts/publication_guard.py"
+hash_file="$repository/publication-denylist.sha256"
+denylist="${PUBLICATION_DENYLIST:-}"
+
+scan_args=(scan --hash-file "$hash_file")
+if [[ -n "$denylist" ]]; then
+    scan_args+=(--denylist "$denylist")
+fi
+
+mapfile -d '' tracked < <(git -C "$repository" ls-files -z)
+paths=()
+for path in "${tracked[@]}"; do
+    paths+=("$repository/$path")
+done
+python3 "$scanner" "${scan_args[@]}" "${paths[@]}"
+
+temporary_dir=$(mktemp -d)
+trap 'rm -rf -- "$temporary_dir"' EXIT
+
+git -C "$repository" log --format='%H%n%B' --all >"$temporary_dir/commit-messages.txt"
+git -C "$repository" diff --binary upstream/main..HEAD >"$temporary_dir/outgoing.patch" 2>/dev/null || :
+printf '%s\n%s\n' "${PULL_REQUEST_TITLE:-}" "${PULL_REQUEST_BODY:-}" >"$temporary_dir/pull-request.txt"
+python3 "$scanner" "${scan_args[@]}" \
+    "$temporary_dir/commit-messages.txt" \
+    "$temporary_dir/outgoing.patch" \
+    "$temporary_dir/pull-request.txt"
+
+git_scan_args=(scan-git --repository "$repository" --hash-file "$hash_file")
+if [[ -n "$denylist" ]]; then
+    git_scan_args+=(--denylist "$denylist")
+fi
+python3 "$scanner" "${git_scan_args[@]}"
+
+printf 'publication checks passed\n'

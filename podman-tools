@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly program_name="${0##*/}"
+readonly profile_name="dev-ubuntu24"
+readonly image_ref="localhost/podman-tools:dev-ubuntu24-local"
+readonly ubuntu_tag="ubuntu:24.04"
+readonly ubuntu_amd64_digest="sha256:1e0a86e57d247923571b75e0aaf48a1449cf8c543d51fb3e07a4a7d7bfa79316"
+readonly ubuntu_arm64_digest="sha256:95fa486768020359141f1318720f43e7982ef926c792891d984aef9aaf05e7ea"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly script_dir
+readonly podman_bin="${PODMAN_TOOLS_PODMAN:-podman}"
+
+die() {
+    printf '%s: %s\n' "$program_name" "$*" >&2
+    exit 2
+}
+
+usage() {
+    cat <<EOF
+usage:
+  $program_name profiles
+  $program_name image dev-ubuntu24
+  $program_name build dev-ubuntu24 [--platform PLATFORM] [--no-cache]
+  $program_name run dev-ubuntu24 [OPTIONS] [-- COMMAND...]
+EOF
+}
+
+require_profile() {
+    [[ "${1:-}" == "$profile_name" ]] || die "unknown profile: ${1:-<missing>}"
+}
+
+resolve_platform() {
+    local requested="${1:-}" machine
+    if [[ -z "$requested" ]]; then
+        machine=$(uname -m)
+        requested="$machine"
+    fi
+
+    case "$requested" in
+        amd64 | x86_64 | linux/amd64)
+            printf 'linux/amd64\n'
+            ;;
+        arm64 | aarch64 | linux/arm64)
+            printf 'linux/arm64\n'
+            ;;
+        *)
+            die "unsupported platform: $requested"
+            ;;
+    esac
+}
+
+base_for_platform() {
+    case "$1" in
+        linux/amd64)
+            printf 'ubuntu@%s\n' "$ubuntu_amd64_digest"
+            ;;
+        linux/arm64)
+            printf 'ubuntu@%s\n' "$ubuntu_arm64_digest"
+            ;;
+        *)
+            die "unsupported platform: $1"
+            ;;
+    esac
+}
+
+command_profiles() {
+    [[ $# -eq 0 ]] || die "profiles takes no arguments"
+    printf '%s\n' "$profile_name"
+}
+
+command_image() {
+    [[ $# -eq 1 ]] || die "image requires exactly one profile"
+    require_profile "$1"
+    printf '%s\n' "$image_ref"
+}
+
+command_build() {
+    [[ $# -ge 1 ]] || die "build requires a profile"
+    require_profile "$1"
+    shift
+
+    local requested_platform='' no_cache=0 platform base
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --platform)
+                [[ $# -ge 2 ]] || die "--platform requires a value"
+                requested_platform="$2"
+                shift 2
+                ;;
+            --no-cache)
+                no_cache=1
+                shift
+                ;;
+            *)
+                die "invalid build option: $1"
+                ;;
+        esac
+    done
+
+    platform=$(resolve_platform "$requested_platform")
+    base=$(base_for_platform "$platform")
+
+    local -a args=(
+        build
+        --platform "$platform"
+        --build-arg "UBUNTU_BASE=$base"
+        --build-arg "UBUNTU_BASE_TAG=$ubuntu_tag"
+        --tag "$image_ref"
+        --file "$script_dir/images/dev-ubuntu24/Containerfile"
+    )
+    ((no_cache == 0)) || args+=(--no-cache)
+    args+=("$script_dir")
+    "$podman_bin" "${args[@]}"
+}
+
+git_or_current_root() {
+    local root
+    if root=$(git rev-parse --show-toplevel 2>/dev/null); then
+        cd -- "$root" && pwd -P
+    else
+        pwd -P
+    fi
+}
+
+append_host_config_mounts() {
+    local -n destination=$1
+    local host_home="${HOME:?HOME is not set}"
+
+    [[ ! -f "$host_home/.gitconfig" ]] || \
+        destination+=(--volume "$host_home/.gitconfig:/home/dev/.gitconfig:ro")
+    [[ ! -d "$host_home/.ssh" ]] || \
+        destination+=(--volume "$host_home/.ssh:/home/dev/.ssh:ro")
+    [[ ! -d "$host_home/.config/gh" ]] || \
+        destination+=(--volume "$host_home/.config/gh:/home/dev/.config/gh:ro")
+}
+
+command_run() {
+    [[ $# -ge 1 ]] || die "run requires a profile"
+    require_profile "$1"
+    shift
+
+    local workdir='' network='' container_name=''
+    local host_config=1 keep=0 tty_mode='auto'
+    local -a env_options=() volume_options=() command_args=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -e | --env)
+                [[ $# -ge 2 ]] || die "$1 requires KEY=VALUE"
+                [[ "$2" == *=* && "$2" != =* ]] || die "invalid environment assignment: $2"
+                env_options+=(--env "$2")
+                shift 2
+                ;;
+            -v | --volume)
+                [[ $# -ge 2 && -n "$2" ]] || die "$1 requires a volume"
+                volume_options+=(--volume "$2")
+                shift 2
+                ;;
+            -w | --workdir)
+                [[ $# -ge 2 && -n "$2" ]] || die "$1 requires a path"
+                workdir="$2"
+                shift 2
+                ;;
+            --network)
+                [[ $# -ge 2 && -n "$2" ]] || die "--network requires a value"
+                network="$2"
+                shift 2
+                ;;
+            --name)
+                [[ $# -ge 2 && -n "$2" ]] || die "--name requires a value"
+                container_name="$2"
+                shift 2
+                ;;
+            --no-host-config)
+                host_config=0
+                shift
+                ;;
+            --keep)
+                keep=1
+                shift
+                ;;
+            --tty)
+                tty_mode='yes'
+                shift
+                ;;
+            --no-tty)
+                tty_mode='no'
+                shift
+                ;;
+            --)
+                shift
+                command_args=("$@")
+                break
+                ;;
+            -*)
+                die "invalid run option: $1"
+                ;;
+            *)
+                command_args=("$@")
+                break
+                ;;
+        esac
+    done
+
+    if ! "$podman_bin" image exists "$image_ref"; then
+        printf '%s: missing local image %s; build it with: %s build %s\n' \
+            "$program_name" "$image_ref" "$program_name" "$profile_name" >&2
+        exit 2
+    fi
+
+    local workspace host_uid host_gid home_volume use_tty=0 interactive=0
+    workspace=$(git_or_current_root)
+    [[ -n "$workdir" ]] || workdir="$workspace"
+    host_uid=$(id -u)
+    host_gid=$(id -g)
+    home_volume="podman-tools-home-${profile_name}-uid${host_uid}"
+
+    case "$tty_mode" in
+        yes) use_tty=1 ;;
+        no) use_tty=0 ;;
+        auto)
+            [[ -t 0 && -t 1 ]] && use_tty=1
+            ;;
+    esac
+    [[ ${#command_args[@]} -gt 0 ]] || interactive=1
+    ((use_tty == 0)) || interactive=1
+    if ((interactive == 1)) && [[ -z "$network" ]]; then
+        network='host'
+    fi
+
+    local -a args=(
+        run
+        --pull=never
+        --userns=keep-id
+        --user 0:0
+        # Leave UID/GID ownership to the entrypoint; Podman's injected host
+        # passwd entry would otherwise collide with the dev account remap.
+        --passwd=false
+        --security-opt=no-new-privileges
+        --env "PODMAN_TOOLS_HOST_UID=$host_uid"
+        --env "PODMAN_TOOLS_HOST_GID=$host_gid"
+        --volume "$home_volume:/home/dev"
+        --volume "$workspace:$workspace"
+        --workdir "$workdir"
+    )
+    ((keep == 1)) || args+=(--rm)
+    ((use_tty == 0)) || args+=(--interactive --tty)
+    [[ -z "$network" ]] || args+=(--network "$network")
+    [[ -z "$container_name" ]] || args+=(--name "$container_name")
+    args+=("${env_options[@]}" "${volume_options[@]}")
+    ((host_config == 0)) || append_host_config_mounts args
+    args+=("$image_ref")
+
+    if [[ ${#command_args[@]} -eq 0 ]]; then
+        command_args=(bash --login)
+    fi
+    args+=("${command_args[@]}")
+    "$podman_bin" "${args[@]}"
+}
+
+main() {
+    [[ $# -ge 1 ]] || {
+        usage >&2
+        exit 2
+    }
+
+    local command_name="$1"
+    shift
+    case "$command_name" in
+        profiles) command_profiles "$@" ;;
+        image) command_image "$@" ;;
+        build) command_build "$@" ;;
+        run) command_run "$@" ;;
+        -h | --help | help) usage ;;
+        *) die "unknown command: $command_name" ;;
+    esac
+}
+
+main "$@"
